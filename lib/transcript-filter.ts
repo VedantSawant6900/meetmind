@@ -1,6 +1,8 @@
 import type { AudioChunkStats, TranscriptFilterContext, TranscriptLine } from "./client-types";
+import { normalizeWords, splitWords } from "./text-words";
 
 const DUPLICATE_SIMILARITY_THRESHOLD = 0.86;
+const MIN_REPEATED_TAIL_WORDS = 4;
 const WEAK_AUDIO_RMS = 0.03;
 const WEAK_SPEECH_SAMPLE_RATIO = 0.18;
 const HIGH_NO_SPEECH_PROBABILITY = 0.55;
@@ -11,16 +13,12 @@ const LOW_CONFIDENCE_FRAGMENT_COMPRESSION_RATIO = 0.35;
 const WEAK_ARTIFACT_NO_SPEECH_PROBABILITY = 0.15;
 
 export function normalizeTranscriptText(text: string) {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return normalizeWords(text);
 }
 
 export function textSimilarity(first: string, second: string) {
-  const firstWords = new Set(normalizeTranscriptText(first).split(" ").filter(Boolean));
-  const secondWords = new Set(normalizeTranscriptText(second).split(" ").filter(Boolean));
+  const firstWords = new Set(splitWords(first));
+  const secondWords = new Set(splitWords(second));
 
   if (firstWords.size === 0 || secondWords.size === 0) {
     return 0;
@@ -47,13 +45,12 @@ export function isLikelySubtitleArtifact(text: string) {
 }
 
 export function isLikelyNonEnglishShortArtifact(text: string) {
-  const normalized = normalizeTranscriptText(text);
-  const words = normalized.split(" ").filter(Boolean);
+  const words = splitWords(text);
   return words.length > 0 && words.length <= 4 && /[^\u0000-\u007f]/.test(text);
 }
 
 export function isLowInformationFragment(text: string) {
-  const words = normalizeTranscriptText(text).split(" ").filter(Boolean);
+  const words = splitWords(text);
 
   if (words.length === 0) {
     return true;
@@ -150,6 +147,13 @@ export function getTranscriptFilterReason(text: string, recentLines: TranscriptL
     return "low_information_weak_signal";
   }
 
+  // Short replies such as "Yes" are often genuinely repeated, so only drop those when the audio was weak.
+  const isShort = splitWords(text).length < MIN_REPEATED_TAIL_WORDS;
+
+  if (isShort && context && !hasLowConfidenceFragmentSignal(context)) {
+    return null;
+  }
+
   const duplicate = recentLines.slice(-4).some((line) => {
     const previous = normalizeTranscriptText(line.text);
 
@@ -159,8 +163,7 @@ export function getTranscriptFilterReason(text: string, recentLines: TranscriptL
 
     return (
       previous === normalized ||
-      previous.endsWith(normalized) ||
-      normalized.endsWith(previous) ||
+      (!isShort && previous.endsWith(normalized)) ||
       textSimilarity(line.text, text) >= DUPLICATE_SIMILARITY_THRESHOLD
     );
   });

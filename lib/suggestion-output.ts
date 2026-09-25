@@ -1,9 +1,13 @@
 import type { Suggestion } from "./client-types";
 import type { SuggestionPlan, SuggestionType } from "./suggestion-strategy";
 import { VALID_SUGGESTION_TYPES } from "./suggestion-strategy";
+import { normalizeWords, splitWords } from "./text-words";
 
 export const SUGGESTION_PREVIEW_WORD_LIMIT = 24;
 const DUPLICATE_SIMILARITY_THRESHOLD = 0.72;
+// Share of the shorter card that also appears in the other one. Cards about one topic naturally share a few nouns.
+const DUPLICATE_OVERLAP_THRESHOLD = 0.65;
+const MIN_DUPLICATE_SHARED_WORDS = 3;
 
 const TYPE_ALIASES: Record<string, SuggestionType> = {
   answer: "answer",
@@ -93,11 +97,8 @@ export function suggestionWordCount(text: string) {
 }
 
 function normalizeForComparison(text: string) {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter((word) => word.length > 2 && !SUGGESTION_STOP_WORDS.has(word))
+  return splitWords(text)
+    .filter((word) => (word.length > 2 || /[^\u0000-\u007f]/.test(word)) && !SUGGESTION_STOP_WORDS.has(word))
     .join(" ");
 }
 
@@ -119,7 +120,7 @@ function textSimilarity(first: string, second: string) {
   return sharedWords / Math.max(firstWords.size, secondWords.size);
 }
 
-function sharedWordCount(first: string, second: string) {
+function hasHighWordOverlap(first: string, second: string) {
   const firstWords = new Set(normalizeForComparison(first).split(" ").filter(Boolean));
   const secondWords = new Set(normalizeForComparison(second).split(" ").filter(Boolean));
   let sharedWords = 0;
@@ -130,14 +131,14 @@ function sharedWordCount(first: string, second: string) {
     }
   });
 
-  return sharedWords;
+  const shorterLength = Math.min(firstWords.size, secondWords.size);
+  return sharedWords >= MIN_DUPLICATE_SHARED_WORDS && sharedWords / shorterLength >= DUPLICATE_OVERLAP_THRESHOLD;
 }
 
 export function isVagueSuggestion(text: string) {
-  const normalized = text.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
-  const words = normalized.split(" ").filter(Boolean);
+  const normalized = normalizeWords(text);
 
-  if (words.length < 3) {
+  if (splitWords(text).length < 3) {
     return true;
   }
 
@@ -184,7 +185,7 @@ export function validateSuggestionQuality(suggestions: Suggestion[], plan: Sugge
         (firstText === secondText ||
           firstText.includes(secondText) ||
           secondText.includes(firstText) ||
-          sharedWordCount(suggestions[firstIndex].text, suggestions[secondIndex].text) >= 3 ||
+          hasHighWordOverlap(suggestions[firstIndex].text, suggestions[secondIndex].text) ||
           textSimilarity(suggestions[firstIndex].text, suggestions[secondIndex].text) >= DUPLICATE_SIMILARITY_THRESHOLD)
       ) {
         issues.push(`Suggestions ${firstIndex + 1} and ${secondIndex + 1} are too similar.`);
@@ -195,7 +196,12 @@ export function validateSuggestionQuality(suggestions: Suggestion[], plan: Sugge
   return issues;
 }
 
-export function parseSuggestions(content: string, plan: SuggestionPlan) {
+type ParseOptions = {
+  // Accept usable cards that miss a style rule. Real AI cards beat canned ones once a correction has been tried.
+  lenient?: boolean;
+};
+
+export function parseSuggestions(content: string, plan: SuggestionPlan, options: ParseOptions = {}) {
   const parsed = JSON.parse(extractJsonObject(content)) as {
     suggestions?: Array<{
       type?: unknown;
@@ -222,6 +228,14 @@ export function parseSuggestions(content: string, plan: SuggestionPlan) {
 
   if (suggestions.length !== 3) {
     throw new Error("Suggestion model did not return exactly 3 suggestions.");
+  }
+
+  if (options.lenient) {
+    if (suggestions.some((suggestion) => isVagueSuggestion(suggestion.text))) {
+      throw new Error("Suggestion output is too generic to use.");
+    }
+
+    return suggestions;
   }
 
   const qualityIssues = validateSuggestionQuality(suggestions, plan);

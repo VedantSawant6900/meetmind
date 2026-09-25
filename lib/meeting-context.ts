@@ -1,3 +1,5 @@
+import { isUnspacedScript, splitWords } from "./text-words";
+
 export type TranscriptLine = {
   time?: string;
   text?: string;
@@ -341,10 +343,11 @@ export function formatMeetingCues(cues: MeetingCues) {
 function tokenize(value: string) {
   return value
     .toLowerCase()
-    .replace(/[^a-z0-9\s/-]/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N}\s/-]/gu, " ")
     .split(/\s+/)
     .map((token) => token.replace(/^[-/]+|[-/]+$/g, ""))
-    .filter((token) => token.length >= 3 && !STOP_WORDS.has(token));
+    .flatMap((token) => (isUnspacedScript(token) ? splitWords(token).filter((word) => word.length >= 2) : token.length >= 3 ? [token] : []))
+    .filter((token) => !STOP_WORDS.has(token));
 }
 
 function scoreOlderLine(line: CleanTranscriptLine, queryTokens: Set<string>, totalLineCount: number) {

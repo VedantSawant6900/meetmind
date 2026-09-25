@@ -90,4 +90,43 @@ describe("transcript-filter", () => {
 
     expect(reason).toBe("low_information_weak_signal");
   });
+
+  const clearAudio = {
+    audioStats: {
+      audioType: "audio/webm",
+      audioSize: 90_000,
+      durationMs: 30_000,
+      speechSamples: 100,
+      totalSamples: 140,
+      maxRms: 0.2,
+    },
+    quality: { noSpeechProbability: 0.01, avgLogprob: -0.2, maxCompressionRatio: 1.2 },
+  };
+  const lineOf = (text: string) => [{ id: 1, time: "", text, startedAt: "", endedAt: "" }];
+
+  it.each([
+    ["Hindi", "हमें शुक्रवार से पहले चेकआउट की समस्या ठीक करनी है"],
+    ["Chinese", "我们需要在星期五之前解决结账问题"],
+    ["Arabic", "نحتاج إلى إصلاح المشكلة قبل يوم الجمعة"],
+  ])("keeps clear %s speech", (_language, text) => {
+    expect(getTranscriptFilterReason(text, [], clearAudio)).toBeNull();
+    expect(getTranscriptFilterReason(text, lineOf(text), clearAudio)).toBe("duplicate");
+  });
+
+  it("keeps clear short replies that echo the previous line", () => {
+    expect(getTranscriptFilterReason("Yes", lineOf("I think yes"), clearAudio)).toBeNull();
+    expect(getTranscriptFilterReason("Yes", lineOf("Yes"), clearAudio)).toBeNull();
+  });
+
+  it("keeps new speech that ends with an earlier phrase", () => {
+    expect(
+      getTranscriptFilterReason("Legal is done so we can ship on Friday", lineOf("ship on Friday"), clearAudio),
+    ).toBeNull();
+  });
+
+  it("still drops a repeated tail of the previous line", () => {
+    expect(
+      getTranscriptFilterReason("we can ship on Friday", lineOf("Legal is done so we can ship on Friday"), clearAudio),
+    ).toBe("duplicate");
+  });
 });

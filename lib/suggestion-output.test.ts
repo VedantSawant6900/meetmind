@@ -78,4 +78,39 @@ describe("parseSuggestions", () => {
       ),
     ).toThrow(/too similar/i);
   });
+
+  const toJson = (cards: Array<[string, string]>) =>
+    JSON.stringify({ suggestions: cards.map(([type, text]) => ({ type, text })) });
+
+  it("accepts different cards about the same topic", () => {
+    const cards: Array<[string, string]> = [
+      ["question", "Who owns fixing the checkout API latency before Friday's launch?"],
+      ["talking", "Propose delaying Friday's launch until checkout API latency drops below 200ms."],
+      ["fact", "Verify that Redis caching really cut checkout API latency by 40%."],
+    ];
+
+    expect(parseSuggestions(toJson(cards), plan)).toHaveLength(3);
+  });
+
+  it.each([
+    ["Hindi", ["शुक्रवार से पहले इसे कौन ठीक करेगा?", "पहले दस प्रतिशत ग्राहकों को भेजें", "रेडिस के दावे की पुष्टि करें"]],
+    ["Chinese", ["谁负责在星期五之前修复这个问题？", "建议先向少数客户发布", "核实缓存降低延迟的说法"]],
+  ])("accepts %s suggestions", (_language, [question, talking, fact]) => {
+    expect(
+      parseSuggestions(toJson([["question", question], ["talking", talking], ["fact", fact]]), plan),
+    ).toHaveLength(3);
+  });
+
+  it("lenient mode keeps usable cards but still rejects generic ones", () => {
+    const usable = toJson([
+      ["talking", "Say launch ownership still needs to be assigned before sign-off."],
+      ["answer", "Launch is most likely blocked until legal approves."],
+      ["fact", "Verify whether Friday is still realistic."],
+    ]);
+    const generic = toJson([["question", "Discuss timeline"], ["talking", "Review next steps"], ["fact", "Follow up"]]);
+
+    expect(() => parseSuggestions(usable, plan)).toThrow(/missing required/i);
+    expect(parseSuggestions(usable, plan, { lenient: true })).toHaveLength(3);
+    expect(() => parseSuggestions(generic, plan, { lenient: true })).toThrow(/too generic/i);
+  });
 });
