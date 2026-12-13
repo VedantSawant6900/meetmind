@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect } from "react";
+import type { ModelKind, ModelList } from "../lib/client-types";
+import { BACKEND_OFFLINE_MESSAGE, getModelProblem } from "../lib/model-list";
 import {
   MAX_CHUNK_INTERVAL_SECONDS,
   MAX_CONTEXT_LINES,
@@ -11,8 +13,7 @@ import {
 type SettingsModalProps = {
   open: boolean;
   groqApiKey: string;
-  localApiKeyReady: boolean;
-  serverGroqKeyAvailable: boolean;
+  modelList: ModelList | "offline" | null;
   whisperModel: string;
   transcriptionLanguage: string;
   suggestionModel: string;
@@ -36,11 +37,43 @@ type SettingsModalProps = {
   onResetDefaults: () => void;
 };
 
+type ModelFieldProps = {
+  id: string;
+  label: string;
+  kind: ModelKind;
+  value: string;
+  modelList: ModelList | "offline" | null;
+  hasGroqKey: boolean;
+  onChange: (value: string) => void;
+};
+
+function ModelField({ id, label, kind, value, modelList, hasGroqKey, onChange }: ModelFieldProps) {
+  const list = modelList === "offline" ? null : modelList;
+  const problem = getModelProblem(modelList, value, kind, hasGroqKey);
+
+  return (
+    <label className="settings-field" htmlFor={id}>
+      <span>{label}</span>
+      <input
+        autoComplete="off"
+        id={id}
+        list={`${id}Options`}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={list ? `${list.defaults[kind]} (default)` : "Default"}
+        value={value}
+      />
+      <datalist id={`${id}Options`}>
+        {list?.models.filter((model) => model.kind === kind).map((model) => <option key={model.name} value={model.name} />)}
+      </datalist>
+      {problem && problem !== BACKEND_OFFLINE_MESSAGE ? <div className="settings-note">{problem}</div> : null}
+    </label>
+  );
+}
+
 export function SettingsModal({
   open,
   groqApiKey,
-  localApiKeyReady,
-  serverGroqKeyAvailable,
+  modelList,
   whisperModel,
   transcriptionLanguage,
   suggestionModel,
@@ -82,6 +115,8 @@ export function SettingsModal({
     return null;
   }
 
+  const hasGroqKey = groqApiKey.trim().length > 0;
+
   return (
     <div
       className="settings-backdrop"
@@ -110,19 +145,20 @@ export function SettingsModal({
               type="password"
               value={groqApiKey}
             />
-            {serverGroqKeyAvailable ? (
-              <div className="settings-note">
-                {localApiKeyReady
-                  ? "A pasted key overrides the server GROQ_API_KEY for this browser session."
-                  : "This deployment already has GROQ_API_KEY configured, so the app can run without pasting a key here."}
-              </div>
-            ) : null}
+            <div className="settings-note">
+              {modelList === "offline" ? BACKEND_OFFLINE_MESSAGE : "Optional. Keys for every provider can go in backend/.env."}
+            </div>
           </label>
 
-          <label className="settings-field" htmlFor="whisperModel">
-            <span>Whisper model</span>
-            <input id="whisperModel" onChange={(event) => onWhisperModelChange(event.target.value)} value={whisperModel} />
-          </label>
+          <ModelField
+            hasGroqKey={hasGroqKey}
+            id="whisperModel"
+            kind="transcription"
+            label="Transcription model"
+            modelList={modelList}
+            onChange={onWhisperModelChange}
+            value={whisperModel}
+          />
 
           <label className="settings-field" htmlFor="transcriptionLanguage">
             <span>Transcript language</span>
@@ -133,14 +169,15 @@ export function SettingsModal({
             />
           </label>
 
-          <label className="settings-field" htmlFor="suggestionModel">
-            <span>Suggestion model</span>
-            <input
-              id="suggestionModel"
-              onChange={(event) => onSuggestionModelChange(event.target.value)}
-              value={suggestionModel}
-            />
-          </label>
+          <ModelField
+            hasGroqKey={hasGroqKey}
+            id="suggestionModel"
+            kind="text"
+            label="Suggestion and chat model"
+            modelList={modelList}
+            onChange={onSuggestionModelChange}
+            value={suggestionModel}
+          />
 
           <label className="settings-field" htmlFor="chunkIntervalSeconds">
             <span>Chunk interval</span>

@@ -1,6 +1,6 @@
 import { writeErrorLog, writeLog } from "../../../lib/server-logger";
 import { DEFAULT_LIVE_SUGGESTION_PROMPT } from "../../../lib/default-prompts";
-import { fetchGroqWithRetry } from "../../../lib/groq-retry";
+import { fetchModelWithRetry, getModelError, groqKeyHeaders, modelApiUrl } from "../../../lib/model-api";
 import { buildMeetingContext } from "../../../lib/meeting-context";
 import { parseSuggestions, SUGGESTION_PREVIEW_WORD_LIMIT } from "../../../lib/suggestion-output";
 import { buildFallbackSuggestions } from "../../../lib/suggestion-fallback";
@@ -8,8 +8,6 @@ import { buildSuggestionPlan, type SuggestionPlan, type SuggestionType } from ".
 
 export const runtime = "nodejs";
 
-const GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions";
-const DEFAULT_SUGGESTION_MODEL = "openai/gpt-oss-120b";
 const DEFAULT_SUGGESTION_CONTEXT_LINES = 18;
 const MIN_RECENT_CONTEXT_LINES = 6;
 const MAX_RECENT_CONTEXT_LINES = 24;
@@ -52,15 +50,6 @@ type GroqMessage = {
 
 function jsonError(message: string, status: number) {
   return Response.json({ error: message }, { status });
-}
-
-function getGroqError(body: string) {
-  try {
-    const parsed = JSON.parse(body) as GroqChatCompletionResponse;
-    return parsed.error?.message ?? body;
-  } catch {
-    return body;
-  }
 }
 
 function getContextLineCount(value: unknown) {
@@ -161,11 +150,11 @@ Keep exactly 3 suggestions, use at least two different types, keep every text un
   ];
 }
 
-async function requestSuggestions(apiKey: string, model: string, messages: GroqMessage[]) {
-  return fetchGroqWithRetry(GROQ_CHAT_COMPLETIONS_URL, {
+async function requestSuggestions(keyHeaders: Record<string, string>, model: string, messages: GroqMessage[]) {
+  return fetchModelWithRetry(modelApiUrl("/chat/completions"), {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${apiKey}`,
+      ...keyHeaders,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -188,8 +177,24 @@ function shouldUseFallbackForStatus(status: number) {
   return status === 429 || status >= 500;
 }
 
-function shouldAttemptCorrection(message: string) {
-  return !message.startsWith("Suggestion output failed quality checks:");
+function parseUsableSuggestions(content: string, plan: SuggestionPlan): Suggestion[] | null {
+  try {
+    return parseSuggestions(content, plan, { lenient: true });
+  } catch {
+    return null;
+  }
+}
+
+function getFallbackNotice(status?: number) {
+  if (status === 429) {
+    return "The AI model's rate limit was reached.";
+  }
+
+  if (status === undefined || status >= 500) {
+    return "The AI model is unavailable right now.";
+  }
+
+  return "The AI reply could not be used.";
 }
 
 async function buildFallbackResponse(options: {
@@ -268,22 +273,14 @@ async function buildFallbackResponse(options: {
     meetingMode: suggestionPlan.meetingMode,
     meetingModeLabel: suggestionPlan.meetingModeLabel,
     selectionPlan: suggestionPlan.slots,
+    source: "fallback",
+    fallbackNotice: getFallbackNotice(status),
   });
 }
 
 export async function POST(request: Request) {
   const requestedAt = new Date();
-  const apiKey = request.headers.get("x-groq-api-key")?.trim() || process.env.GROQ_API_KEY?.trim();
-
-  if (!apiKey) {
-    await writeErrorLog({
-      event: "suggestions_rejected",
-      reason: "missing_api_key",
-      requestedAt: requestedAt.toISOString(),
-    });
-    return jsonError("Missing Groq API key.", 400);
-  }
-
+  const keyHeaders = groqKeyHeaders(request);
   let payload: SuggestionsRequest;
 
   try {
@@ -297,9 +294,7 @@ export async function POST(request: Request) {
     return jsonError("Expected JSON payload.", 400);
   }
 
-  const requestedModel = typeof payload.model === "string" && payload.model.trim()
-    ? payload.model.trim()
-    : DEFAULT_SUGGESTION_MODEL;
+  const requestedModel = typeof payload.model === "string" ? payload.model.trim() : "";
   const systemPrompt = typeof payload.prompt === "string" && payload.prompt.trim()
     ? payload.prompt.trim()
     : DEFAULT_LIVE_SUGGESTION_PROMPT;
@@ -346,7 +341,7 @@ export async function POST(request: Request) {
   let groqResult;
 
   try {
-    groqResult = await requestSuggestions(apiKey, requestedModel, buildMessages(userPayload, systemPrompt));
+    groqResult = await requestSuggestions(keyHeaders, requestedModel, buildMessages(userPayload, systemPrompt));
   } catch (error) {
     const message = error instanceof Error ? error.message : "Suggestion request failed before a response was returned.";
     return buildFallbackResponse({
@@ -372,7 +367,7 @@ export async function POST(request: Request) {
   let transportRetryDelayMs = groqResult.totalRetryDelayMs;
 
   if (!groqResponse.ok) {
-    const error = getGroqError(responseBody);
+    const error = getModelError(responseBody);
     const failedAt = new Date();
     const durationMs = failedAt.getTime() - requestedAt.getTime();
 
@@ -430,6 +425,7 @@ export async function POST(request: Request) {
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not parse suggestions.";
     const correctionStartedAt = new Date();
+    const usableFirstReply = parseUsableSuggestions(rawContent, suggestionPlan);
 
     await writeLog("suggestions", {
       event: "suggestions_correction_started",
@@ -440,26 +436,9 @@ export async function POST(request: Request) {
       responseLength: responseBody.length,
     });
 
-    if (!shouldAttemptCorrection(message)) {
-      return buildFallbackResponse({
-        requestedAt,
-        requestedModel,
-        transcriptLines,
-        transcriptContextLength,
-        contextLineCount,
-        systemPromptLength: systemPrompt.length,
-        meetingContext,
-        suggestionPlan,
-        fallbackReason: message,
-        correctionUsed,
-        retryCount: transportRetryCount,
-        retryDelayMs: transportRetryDelayMs,
-      });
-    }
-
     try {
       groqResult = await requestSuggestions(
-        apiKey,
+        keyHeaders,
         requestedModel,
         buildCorrectionMessages(userPayload, systemPrompt, rawContent, message, suggestionPlan),
       );
@@ -469,20 +448,22 @@ export async function POST(request: Request) {
           ? correctionTransportError.message
           : "Suggestion correction request failed before a response was returned.";
 
-      return buildFallbackResponse({
-        requestedAt,
-        requestedModel,
-        transcriptLines,
-        transcriptContextLength,
-        contextLineCount,
-        systemPromptLength: systemPrompt.length,
-        meetingContext,
-        suggestionPlan,
-        fallbackReason: correctionTransportMessage,
-        correctionUsed: true,
-        retryCount: transportRetryCount,
-        retryDelayMs: transportRetryDelayMs,
-      });
+      if (!usableFirstReply) {
+        return buildFallbackResponse({
+          requestedAt,
+          requestedModel,
+          transcriptLines,
+          transcriptContextLength,
+          contextLineCount,
+          systemPromptLength: systemPrompt.length,
+          meetingContext,
+          suggestionPlan,
+          fallbackReason: correctionTransportMessage,
+          correctionUsed: true,
+          retryCount: transportRetryCount,
+          retryDelayMs: transportRetryDelayMs,
+        });
+      }
     }
 
     groqResponse = groqResult.response;
@@ -491,8 +472,8 @@ export async function POST(request: Request) {
     transportRetryCount += groqResult.retryCount;
     transportRetryDelayMs += groqResult.totalRetryDelayMs;
 
-    if (!groqResponse.ok) {
-      const groqError = getGroqError(responseBody);
+    if (!groqResponse.ok && !usableFirstReply) {
+      const groqError = getModelError(responseBody);
       const failedAt = new Date();
       const durationMs = failedAt.getTime() - requestedAt.getTime();
 
@@ -545,39 +526,44 @@ export async function POST(request: Request) {
       rawContent = getCompletionContent(responseBody);
       suggestions = parseSuggestions(rawContent, suggestionPlan);
     } catch (correctionError) {
+      const usableSuggestions = parseUsableSuggestions(rawContent, suggestionPlan) ?? usableFirstReply;
       const completedAt = new Date();
       const durationMs = completedAt.getTime() - requestedAt.getTime();
       const correctionMessage =
         correctionError instanceof Error ? correctionError.message : "Could not parse corrected suggestions.";
 
-      await writeErrorLog({
-        event: "suggestions_parse_failed",
-        requestedAt: requestedAt.toISOString(),
-        completedAt: completedAt.toISOString(),
-        durationMs,
-        model: requestedModel,
-        responseLength: responseBody.length,
-        rawContent,
-        firstError: message,
-        error: correctionMessage,
-        correctionUsed,
-      });
+      if (!usableSuggestions) {
+        await writeErrorLog({
+          event: "suggestions_parse_failed",
+          requestedAt: requestedAt.toISOString(),
+          completedAt: completedAt.toISOString(),
+          durationMs,
+          model: requestedModel,
+          responseLength: responseBody.length,
+          rawContent,
+          firstError: message,
+          error: correctionMessage,
+          correctionUsed,
+        });
 
-      return buildFallbackResponse({
-        requestedAt,
-        requestedModel,
-        transcriptLines,
-        transcriptContextLength,
-        contextLineCount,
-        systemPromptLength: systemPrompt.length,
-        meetingContext,
-        suggestionPlan,
-        fallbackReason: correctionMessage,
-        correctionUsed,
-        retryCount: transportRetryCount,
-        retryDelayMs: transportRetryDelayMs,
-        status: 502,
-      });
+        return buildFallbackResponse({
+          requestedAt,
+          requestedModel,
+          transcriptLines,
+          transcriptContextLength,
+          contextLineCount,
+          systemPromptLength: systemPrompt.length,
+          meetingContext,
+          suggestionPlan,
+          fallbackReason: correctionMessage,
+          correctionUsed,
+          retryCount: transportRetryCount,
+          retryDelayMs: transportRetryDelayMs,
+          status: groqResponse.status,
+        });
+      }
+
+      suggestions = usableSuggestions;
     }
   }
 
@@ -625,5 +611,6 @@ export async function POST(request: Request) {
     meetingMode: suggestionPlan.meetingMode,
     meetingModeLabel: suggestionPlan.meetingModeLabel,
     selectionPlan: suggestionPlan.slots,
+    source: "ai",
   });
 }

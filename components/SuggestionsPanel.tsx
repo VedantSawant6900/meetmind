@@ -91,6 +91,11 @@ export function SuggestionsPanel({
             <div key={batch.id}>
               <div className={`sug-batch-meta ${batchPosition === 0 ? "fresh" : "stale"}`}>
                 <span className="meeting-mode-badge">{batch.meetingModeLabel ?? "Live meeting"}</span>
+                {batch.source === "fallback" ? (
+                  <span className="batch-fallback-notice">
+                    Basic suggestions, not from the AI. {batch.fallbackNotice ?? ""}
+                  </span>
+                ) : null}
                 <span className="batch-rationale">{batch.rationale ?? "3 fresh suggestions for the next turn."}</span>
                 <span className="batch-age">
                   {batchPosition === 0 ? `updated ${formatRelativeAge(batch.createdAt, nowMs)}` : batch.time}

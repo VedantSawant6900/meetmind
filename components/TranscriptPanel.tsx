@@ -14,7 +14,10 @@ type TranscriptPanelProps = {
   transcriptionLanguage: string;
   transcriptLines: TranscriptLine[];
   transcriptBodyRef: RefObject<HTMLDivElement | null>;
+  failedChunkCount: number;
+  retryingFailedChunks: boolean;
   onMicClick: () => void;
+  onRetryFailedChunks: () => void;
 };
 
 export function TranscriptPanel({
@@ -27,7 +30,10 @@ export function TranscriptPanel({
   transcriptionLanguage,
   transcriptLines,
   transcriptBodyRef,
+  failedChunkCount,
+  retryingFailedChunks,
   onMicClick,
+  onRetryFailedChunks,
 }: TranscriptPanelProps) {
   return (
     <div className="col">
@@ -50,10 +56,21 @@ export function TranscriptPanel({
           {micStatus}
         </div>
       </div>
+      {failedChunkCount > 0 ? (
+        <div className="failed-audio" role="status">
+          <span>
+            {failedChunkCount} audio clip{failedChunkCount === 1 ? "" : "s"} not transcribed yet. Kept until you close
+            this page.
+          </span>
+          <button className="settings-btn" disabled={retryingFailedChunks} onClick={onRetryFailedChunks} type="button">
+            {retryingFailedChunks ? "Retrying..." : "Retry"}
+          </button>
+        </div>
+      ) : null}
       <div className="body" id="transcriptBody" ref={transcriptBodyRef}>
         <div className="help-banner">
           The transcript scrolls and appends new chunks every ~{chunkIntervalSeconds} seconds while recording. Audio
-          is captured from the mic and transcribed with Groq Whisper Large V3 using language{" "}
+          is captured from the mic and transcribed using language{" "}
           {transcriptionLanguage || AUTO_TRANSCRIPTION_LANGUAGE_LABEL}.
         </div>
         {transcriptLines.length === 0 ? (

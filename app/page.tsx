@@ -7,7 +7,7 @@ import { SuggestionsPanel } from "../components/SuggestionsPanel";
 import { TopBar } from "../components/TopBar";
 import { TranscriptPanel } from "../components/TranscriptPanel";
 import { useCurrentTime } from "../hooks/useCurrentTime";
-import { useServerGroqKey } from "../hooks/useServerGroqKey";
+import { useModelList } from "../hooks/useModelList";
 import {
   AUDIO_ACTIVITY_SAMPLE_MS,
   MIN_AUDIO_CHUNK_BYTES,
@@ -45,6 +45,7 @@ import type {
   ChatMessage,
   ChatResponse,
   QueuedChatRequest,
+  RecordedAudioChunk,
   RefreshPhase,
   RenderedBatch,
   StoredSettings,
@@ -59,13 +60,19 @@ import {
   DEFAULT_LIVE_SUGGESTION_PROMPT,
 } from "../lib/default-prompts";
 import { getTranscriptFilterReason } from "../lib/transcript-filter";
+import { getModelProblem } from "../lib/model-list";
+import { canRetryTranscription, getLinesBefore, insertTranscriptLine } from "../lib/transcript-lines";
 import type { SuggestionType } from "../lib/suggestion-strategy";
+
+const AUTO_RECOVER_CHUNK_LIMIT = 3;
 
 export default function Home() {
   const [recording, setRecording] = useState(false);
   const [requestingMic, setRequestingMic] = useState(false);
   const [pendingTranscriptions, setPendingTranscriptions] = useState(0);
   const [transcriptionError, setTranscriptionError] = useState<string | null>(null);
+  const [failedChunkCount, setFailedChunkCount] = useState(0);
+  const [retryingFailedChunks, setRetryingFailedChunks] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [groqApiKey, setGroqApiKey] = useState("");
   const [whisperModel, setWhisperModel] = useState(DEFAULT_WHISPER_MODEL);
@@ -107,6 +114,7 @@ export default function Home() {
   const segmentMaxRmsRef = useRef(0);
   const currentSegmentStartedAtRef = useRef<Date | null>(null);
   const transcriptionQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const failedChunksRef = useRef<RecordedAudioChunk[]>([]);
   const groqApiKeyRef = useRef("");
   const whisperModelRef = useRef(DEFAULT_WHISPER_MODEL);
   const transcriptionLanguageRef = useRef(DEFAULT_TRANSCRIPTION_LANGUAGE);
@@ -130,10 +138,14 @@ export default function Home() {
   const chatBodyRef = useRef<HTMLDivElement>(null);
 
   const nowMs = useCurrentTime();
-  const { serverGroqKeyAvailable, serverGroqKeyAvailableRef } = useServerGroqKey();
+  const modelList = useModelList();
 
-  const localApiKeyReady = groqApiKey.trim().length > 0;
-  const apiKeyReady = localApiKeyReady || serverGroqKeyAvailable;
+  const transcriptionProblem = getModelProblem(
+    modelList,
+    whisperModel,
+    "transcription",
+    groqApiKey.trim().length > 0,
+  );
 
   const generateSuggestionBatch = useCallback(async (trigger: "auto" | "manual") => {
     if (suggestionsLoadingRef.current) {
@@ -141,12 +153,6 @@ export default function Home() {
     }
 
     const apiKey = groqApiKeyRef.current;
-
-    if (!apiKey && !serverGroqKeyAvailableRef.current) {
-      setSuggestionsError("Open Settings to add your Groq API key before generating suggestions.");
-      emitClientLog("suggestions", "suggestions_blocked_missing_api_key", { trigger });
-      return;
-    }
 
     const contextLineLimit = suggestionContextLinesRef.current;
     const serverTranscriptLineLimit = getSuggestionServerTranscriptLineLimit(contextLineLimit);
@@ -223,6 +229,8 @@ export default function Home() {
           meetingMode: payload?.meetingMode,
           meetingModeLabel: payload?.meetingModeLabel,
           selectionPlan: payload?.selectionPlan,
+          source: payload?.source,
+          fallbackNotice: payload?.fallbackNotice,
         },
         ...current,
       ]);
@@ -365,7 +373,11 @@ export default function Home() {
   const appendTranscriptLine = useCallback(
     (text: string, startedAt: Date, endedAt: Date, context?: TranscriptFilterContext) => {
       const currentLines = transcriptLinesRef.current;
-      const filterReason = getTranscriptFilterReason(text, currentLines, context);
+      const filterReason = getTranscriptFilterReason(
+        text,
+        getLinesBefore(currentLines, startedAt.toISOString()),
+        context,
+      );
 
       if (filterReason) {
         emitClientLog("transcription", "transcript_text_filtered", {
@@ -388,7 +400,7 @@ export default function Home() {
         startedAt: startedAt.toISOString(),
         endedAt: endedAt.toISOString(),
       };
-      const nextLines = [...currentLines, line];
+      const nextLines = insertTranscriptLine(currentLines, line);
 
       transcriptLinesRef.current = nextLines;
       setTranscriptLines(nextLines);
@@ -405,15 +417,20 @@ export default function Home() {
     [],
   );
 
+  const keepFailedChunk = useCallback((chunk: RecordedAudioChunk) => {
+    failedChunksRef.current = [...failedChunksRef.current, chunk].sort(
+      (first, second) => first.startedAt.getTime() - second.startedAt.getTime(),
+    );
+    setFailedChunkCount(failedChunksRef.current.length);
+  }, []);
+
+  // Resolves to true when the chunk was transcribed. Chunks that failed for a temporary reason are kept for retry.
   const transcribeAudioChunk = useCallback(
-    async (blob: Blob, startedAt: Date, endedAt: Date, audioStats?: AudioChunkStats) => {
+    async (chunk: RecordedAudioChunk): Promise<boolean> => {
+      const { blob, startedAt, endedAt, audioStats } = chunk;
       const apiKey = groqApiKeyRef.current;
 
-      if (!apiKey && !serverGroqKeyAvailableRef.current) {
-        setTranscriptionError("Paste a Groq API key before starting the mic.");
-        emitClientLog("errors", "transcription_not_started_missing_api_key");
-        return;
-      }
+      let responseStatus: number | null = null;
 
       setPendingTranscriptions((current) => current + 1);
       setTranscriptionError(null);
@@ -453,6 +470,7 @@ export default function Home() {
           headers,
           body: formData,
         });
+        responseStatus = response.status;
         const payload = (await response.json().catch(() => null)) as TranscriptionResponse | null;
 
         if (!response.ok) {
@@ -475,21 +493,65 @@ export default function Home() {
             quality: payload?.quality,
           });
         }
+
+        return true;
       } catch (error) {
+        const willKeepChunk = canRetryTranscription(responseStatus);
+
+        if (willKeepChunk) {
+          keepFailedChunk(chunk);
+        }
+
         setTranscriptionError(transcriptionErrorMessage(error));
         emitClientLog("errors", "transcription_request_failed", {
           error: transcriptionErrorMessage(error),
+          status: responseStatus,
+          keptForRetry: willKeepChunk,
           audioSize: blob.size,
           startedAt: startedAt.toISOString(),
           endedAt: endedAt.toISOString(),
           audioStats,
         });
+        return false;
       } finally {
         setPendingTranscriptions((current) => Math.max(0, current - 1));
       }
     },
-    [appendTranscriptLine],
+    [appendTranscriptLine, keepFailedChunk],
   );
+
+  const recoverFailedChunks = useCallback(
+    (limit: number) => {
+      const task = transcriptionQueueRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          const chunks = failedChunksRef.current.slice(0, limit);
+
+          for (const chunk of chunks) {
+            failedChunksRef.current = failedChunksRef.current.filter((item) => item !== chunk);
+            setFailedChunkCount(failedChunksRef.current.length);
+
+            if (!(await transcribeAudioChunk(chunk))) {
+              break;
+            }
+          }
+        });
+
+      transcriptionQueueRef.current = task;
+      return task;
+    },
+    [transcribeAudioChunk],
+  );
+
+  const handleRetryFailedChunks = useCallback(async () => {
+    setRetryingFailedChunks(true);
+
+    try {
+      await recoverFailedChunks(Number.POSITIVE_INFINITY);
+    } finally {
+      setRetryingFailedChunks(false);
+    }
+  }, [recoverFailedChunks]);
 
   const enqueueTranscription = useCallback(
     (blob: Blob, startedAt: Date, endedAt: Date, audioStats?: AudioChunkStats) => {
@@ -503,12 +565,18 @@ export default function Home() {
 
       const task = transcriptionQueueRef.current
         .catch(() => undefined)
-        .then(() => transcribeAudioChunk(blob, startedAt, endedAt, audioStats));
+        .then(async () => {
+          const succeeded = await transcribeAudioChunk({ blob, startedAt, endedAt, audioStats });
+
+          if (succeeded && failedChunksRef.current.length > 0) {
+            void recoverFailedChunks(AUTO_RECOVER_CHUNK_LIMIT);
+          }
+        });
 
       transcriptionQueueRef.current = task;
       return task;
     },
-    [transcribeAudioChunk],
+    [recoverFailedChunks, transcribeAudioChunk],
   );
 
   const startRecorderSegment = useCallback(
@@ -720,8 +788,8 @@ export default function Home() {
       return;
     }
 
-    if (!apiKeyReady) {
-      setTranscriptionError("Paste a Groq API key before starting the mic.");
+    if (transcriptionProblem) {
+      setTranscriptionError(transcriptionProblem);
       emitClientLog("errors", "recording_blocked_missing_api_key");
       return;
     }
@@ -790,7 +858,7 @@ export default function Home() {
       setRequestingMic(false);
     }
   }, [
-    apiKeyReady,
+    transcriptionProblem,
     clearCountdownTimer,
     recording,
     requestingMic,
@@ -849,12 +917,6 @@ export default function Home() {
       }
 
       const apiKey = groqApiKeyRef.current;
-
-      if (!apiKey && !serverGroqKeyAvailableRef.current) {
-        setChatError("Open Settings to add your Groq API key before using chat.");
-        emitClientLog("chat", "chat_blocked_missing_api_key");
-        return;
-      }
 
       const label = type ? labelFor(type) : undefined;
       const model = suggestionModelRef.current || DEFAULT_SUGGESTION_MODEL;
@@ -1100,8 +1162,8 @@ export default function Home() {
       return transcriptionError;
     }
 
-    if (!apiKeyReady) {
-      return "Open Settings to add your Groq API key before recording.";
+    if (transcriptionProblem) {
+      return transcriptionProblem;
     }
 
     if (requestingMic) {
@@ -1126,7 +1188,7 @@ export default function Home() {
 
     return `Click mic to start. Transcript appends every ~${chunkIntervalSeconds}s.`;
   }, [
-    apiKeyReady,
+    transcriptionProblem,
     chunkIntervalSeconds,
     pendingTranscriptions,
     recording,
@@ -1396,8 +1458,7 @@ export default function Home() {
       <SettingsModal
         open={settingsOpen}
         groqApiKey={groqApiKey}
-        localApiKeyReady={localApiKeyReady}
-        serverGroqKeyAvailable={serverGroqKeyAvailable}
+        modelList={modelList}
         whisperModel={whisperModel}
         transcriptionLanguage={transcriptionLanguage}
         suggestionModel={suggestionModel}
@@ -1432,7 +1493,10 @@ export default function Home() {
           transcriptionLanguage={transcriptionLanguage}
           transcriptLines={transcriptLines}
           transcriptBodyRef={transcriptBodyRef}
+          failedChunkCount={failedChunkCount}
+          retryingFailedChunks={retryingFailedChunks}
           onMicClick={handleMicClick}
+          onRetryFailedChunks={() => void handleRetryFailedChunks()}
         />
 
         <SuggestionsPanel

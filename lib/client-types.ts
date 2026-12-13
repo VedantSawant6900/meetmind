@@ -5,6 +5,8 @@ export type Suggestion = {
   text: string;
 };
 
+export type SuggestionSource = "ai" | "fallback";
+
 export type SelectionPlanSlot = {
   type: SuggestionType;
   reason: string;
@@ -29,6 +31,8 @@ export type RenderedBatch = {
   meetingMode?: string;
   meetingModeLabel?: string;
   selectionPlan?: SelectionPlanSlot[];
+  source?: SuggestionSource;
+  fallbackNotice?: string;
 };
 
 export type ChatMessage = {
@@ -56,6 +60,13 @@ export type AudioChunkStats = {
   maxRms: number;
 };
 
+export type RecordedAudioChunk = {
+  blob: Blob;
+  startedAt: Date;
+  endedAt: Date;
+  audioStats?: AudioChunkStats;
+};
+
 export type TranscriptFilterContext = {
   audioStats?: AudioChunkStats;
   quality?: TranscriptionQuality;
@@ -81,6 +92,8 @@ export type SuggestionsResponse = {
   meetingMode?: string;
   meetingModeLabel?: string;
   selectionPlan?: SelectionPlanSlot[];
+  source?: SuggestionSource;
+  fallbackNotice?: string;
   error?: string;
 };
 
@@ -90,8 +103,11 @@ export type ChatResponse = {
   error?: string;
 };
 
-export type ConfigResponse = {
-  hasServerGroqKey?: boolean;
+export type ModelKind = "text" | "transcription";
+
+export type ModelList = {
+  defaults: Record<ModelKind, string>;
+  models: Array<{ name: string; kind: ModelKind; provider: string; ready: boolean }>;
 };
 
 export type TranscriptionResponse = {

@@ -1,9 +1,16 @@
 import { writeErrorLog, writeLog } from "../../../lib/server-logger";
+import {
+  fetchModelWithRetry,
+  getModelError,
+  groqKeyHeaders,
+  modelApiUrl,
+  type ModelFetchResult,
+} from "../../../lib/model-api";
+import { BACKEND_OFFLINE_MESSAGE } from "../../../lib/model-list";
 
 export const runtime = "nodejs";
 
-const GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions";
-const DEFAULT_TRANSCRIPTION_MODEL = "whisper-large-v3";
+const TRANSCRIPTION_MAX_RETRIES = 2;
 
 type GroqTranscriptionResponse = {
   text?: string;
@@ -48,15 +55,6 @@ function jsonError(message: string, status: number) {
   return Response.json({ error: message }, { status });
 }
 
-function getGroqError(body: string) {
-  try {
-    const parsed = JSON.parse(body) as GroqTranscriptionResponse;
-    return parsed.error?.message ?? body;
-  } catch {
-    return body;
-  }
-}
-
 function getRequestedLanguage(value: FormDataEntryValue | null) {
   if (typeof value !== "string" || !value.trim()) {
     return null;
@@ -67,17 +65,6 @@ function getRequestedLanguage(value: FormDataEntryValue | null) {
 
 export async function POST(request: Request) {
   const requestedAt = new Date();
-  const apiKey = request.headers.get("x-groq-api-key")?.trim() || process.env.GROQ_API_KEY?.trim();
-
-  if (!apiKey) {
-    await writeErrorLog({
-      event: "transcription_rejected",
-      reason: "missing_api_key",
-      requestedAt: requestedAt.toISOString(),
-    });
-    return jsonError("Missing Groq API key.", 400);
-  }
-
   let incomingForm: FormData;
 
   try {
@@ -94,7 +81,7 @@ export async function POST(request: Request) {
   const audio = incomingForm.get("audio");
   const model = incomingForm.get("model");
   const language = incomingForm.get("language");
-  const requestedModel = typeof model === "string" && model.trim() ? model.trim() : DEFAULT_TRANSCRIPTION_MODEL;
+  const requestedModel = typeof model === "string" ? model.trim() : "";
   const requestedLanguage = getRequestedLanguage(language);
 
   if (!(audio instanceof File)) {
@@ -142,8 +129,6 @@ export async function POST(request: Request) {
   if (requestedLanguage) {
     groqForm.append("language", requestedLanguage);
   }
-  groqForm.append("response_format", "verbose_json");
-  groqForm.append("temperature", "0");
 
   await writeLog("groq", {
     event: "groq_transcription_request_started",
@@ -153,20 +138,39 @@ export async function POST(request: Request) {
     audio: audioLog,
   });
 
-  const groqResponse = await fetch(GROQ_TRANSCRIPTION_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: groqForm,
-  });
-  const responseBody = await groqResponse.text();
+  let groqResult: ModelFetchResult;
+
+  try {
+    groqResult = await fetchModelWithRetry(
+      modelApiUrl("/audio/transcriptions"),
+      {
+        method: "POST",
+        headers: groqKeyHeaders(request),
+        body: groqForm,
+      },
+      { maxRetries: TRANSCRIPTION_MAX_RETRIES },
+    );
+  } catch (error) {
+    await writeErrorLog({
+      event: "transcription_failed",
+      requestedAt: requestedAt.toISOString(),
+      completedAt: new Date().toISOString(),
+      model: requestedModel,
+      language: requestedLanguage,
+      audio: audioLog,
+      error: error instanceof Error ? error.message : "Model request failed.",
+    });
+    return jsonError(BACKEND_OFFLINE_MESSAGE, 503);
+  }
+
+  const groqResponse = groqResult.response;
+  const responseBody = groqResult.body;
   const completedAt = new Date();
   const durationMs = completedAt.getTime() - requestedAt.getTime();
 
   if (!groqResponse.ok) {
     const details = `${audio.name || "meeting-chunk"} (${audio.type || "unknown type"}, ${audio.size} bytes)`;
-    const error = getGroqError(responseBody);
+    const error = getModelError(responseBody);
 
     await writeLog("groq", {
       event: "groq_transcription_request_failed",
@@ -194,7 +198,21 @@ export async function POST(request: Request) {
     return jsonError(`${error} Received ${details}.`, groqResponse.status);
   }
 
-  const transcription = JSON.parse(responseBody) as GroqTranscriptionResponse;
+  let transcription: GroqTranscriptionResponse;
+
+  try {
+    transcription = JSON.parse(responseBody) as GroqTranscriptionResponse;
+  } catch {
+    await writeErrorLog({
+      event: "transcription_parse_failed",
+      requestedAt: requestedAt.toISOString(),
+      completedAt: completedAt.toISOString(),
+      model: requestedModel,
+      responseLength: responseBody.length,
+    });
+    return jsonError("The model returned an unreadable transcription.", 502);
+  }
+
   const text = transcription.text?.trim() ?? "";
   const quality = getQualityMetrics(transcription);
 

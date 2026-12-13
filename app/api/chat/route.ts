@@ -1,12 +1,17 @@
 import { writeErrorLog, writeLog } from "../../../lib/server-logger";
 import { DEFAULT_CHAT_PROMPT, DEFAULT_DETAIL_ANSWER_PROMPT } from "../../../lib/default-prompts";
-import { fetchGroqWithRetry } from "../../../lib/groq-retry";
+import {
+  fetchModelWithRetry,
+  getModelError,
+  groqKeyHeaders,
+  modelApiUrl,
+  type ModelFetchResult,
+} from "../../../lib/model-api";
+import { BACKEND_OFFLINE_MESSAGE } from "../../../lib/model-list";
 import { buildMeetingContext } from "../../../lib/meeting-context";
 
 export const runtime = "nodejs";
 
-const GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions";
-const DEFAULT_CHAT_MODEL = "openai/gpt-oss-120b";
 const DEFAULT_DETAIL_CONTEXT_LINES = 80;
 const MIN_RECENT_CONTEXT_LINES = 6;
 const MAX_RECENT_CONTEXT_LINES = 80;
@@ -57,15 +62,6 @@ type GroqMessage = {
 
 function jsonError(message: string, status: number) {
   return Response.json({ error: message }, { status });
-}
-
-function getGroqError(body: string) {
-  try {
-    const parsed = JSON.parse(body) as GroqChatCompletionResponse;
-    return parsed.error?.message ?? body;
-  } catch {
-    return body;
-  }
 }
 
 function trimToLastChars(value: string, maxChars: number) {
@@ -234,17 +230,6 @@ ${getResponseInstructions(suggestionType)}`,
 
 export async function POST(request: Request) {
   const requestedAt = new Date();
-  const apiKey = request.headers.get("x-groq-api-key")?.trim() || process.env.GROQ_API_KEY?.trim();
-
-  if (!apiKey) {
-    await writeErrorLog({
-      event: "chat_rejected",
-      reason: "missing_api_key",
-      requestedAt: requestedAt.toISOString(),
-    });
-    return jsonError("Missing Groq API key.", 400);
-  }
-
   let payload: ChatRequest;
 
   try {
@@ -269,9 +254,7 @@ export async function POST(request: Request) {
     return jsonError("Enter a question or click a suggestion first.", 400);
   }
 
-  const requestedModel = typeof payload.model === "string" && payload.model.trim()
-    ? payload.model.trim()
-    : DEFAULT_CHAT_MODEL;
+  const requestedModel = typeof payload.model === "string" ? payload.model.trim() : "";
   const transcriptLines = Array.isArray(payload.transcriptLines) ? payload.transcriptLines : [];
   const chatMessages = Array.isArray(payload.chatMessages) ? payload.chatMessages : [];
   const chatHistoryContext = getChatHistoryContext(chatMessages);
@@ -307,26 +290,40 @@ export async function POST(request: Request) {
     promptLength: systemPrompt.length,
   });
 
-  const groqResult = await fetchGroqWithRetry(GROQ_CHAT_COMPLETIONS_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
+  let groqResult: ModelFetchResult;
+
+  try {
+    groqResult = await fetchModelWithRetry(modelApiUrl("/chat/completions"), {
+      method: "POST",
+      headers: {
+        ...groqKeyHeaders(request),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: requestedModel,
+        messages: buildMessages(question, meetingContext, chatHistoryContext, systemPrompt, suggestionType),
+        temperature: 0.3,
+        max_tokens: CHAT_MAX_OUTPUT_TOKENS,
+      }),
+    });
+  } catch (error) {
+    await writeErrorLog({
+      event: "chat_failed",
+      requestedAt: requestedAt.toISOString(),
+      completedAt: new Date().toISOString(),
       model: requestedModel,
-      messages: buildMessages(question, meetingContext, chatHistoryContext, systemPrompt, suggestionType),
-      temperature: 0.3,
-      max_tokens: CHAT_MAX_OUTPUT_TOKENS,
-    }),
-  });
+      error: error instanceof Error ? error.message : "Model request failed.",
+    });
+    return jsonError(BACKEND_OFFLINE_MESSAGE, 503);
+  }
+
   const groqResponse = groqResult.response;
   const responseBody = groqResult.body;
   const completedAt = new Date();
   const durationMs = completedAt.getTime() - requestedAt.getTime();
 
   if (!groqResponse.ok) {
-    const error = getGroqError(responseBody);
+    const error = getModelError(responseBody);
 
     await writeLog("groq", {
       event: "groq_chat_request_failed",

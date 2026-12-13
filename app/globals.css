@@ -311,6 +311,18 @@ body {
   color: var(--danger);
 }
 
+.failed-audio {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .transcript-line {
   font-size: 14px;
   line-height: 1.55;
@@ -460,6 +472,12 @@ body {
   letter-spacing: 1px;
   padding: 4px 8px;
   text-transform: uppercase;
+}
+
+.batch-fallback-notice {
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .batch-rationale {
