@@ -1,6 +1,6 @@
 # MeetMind
 
-MeetMind is a TwinMind-style live meeting copilot built for the live suggestions assignment. It records microphone audio, transcribes it with Groq Whisper Large V3, surfaces exactly 3 useful live suggestions every refresh, and expands clicked suggestions into meeting-ready answers in a persistent session chat.
+MeetMind is a TwinMind-style live meeting copilot built for the live suggestions assignment. It records microphone audio, transcribes it with Whisper, surfaces exactly 3 useful live suggestions every refresh, and expands clicked suggestions into meeting-ready answers in a persistent session chat.
 
 The product shape stays intentionally simple:
 
@@ -16,15 +16,15 @@ This version is tuned around the assignment priorities instead of adding extra p
 - Suggestion selection is cue-aware instead of generic: unresolved questions, blockers, decisions, claims, dates, and terminology drive the mix.
 - Clicked answers are structured to help the user say, ask, verify, or explain something immediately.
 - The middle column now shows meeting mode, why the batch was chosen, and clearer freshness/loading states.
-- The client works with either a pasted API key or a server-side `GROQ_API_KEY`, without exposing secrets.
+- Every model is reached through one Python class, so switching is a change of model name.
 - The oversized page was split into reusable UI components plus extracted hooks and shared logic modules.
 - Core logic now has lightweight tests.
 
 ## Core Behavior
 
-- Groq for everything
-- Whisper Large V3 for transcription
-- `openai/gpt-oss-120b` as the default suggestion and chat model
+- Claude, Groq, OpenAI, DeepSeek, Qwen or OpenRouter, chosen by model name
+- Whisper Large V3 on Groq as the default for transcription
+- `openai/gpt-oss-120b` on Groq as the default suggestion and chat model
 - Exactly 3 suggestions per refresh
 - Session-only UX, no login, no persistence after reload
 - Export transcript + suggestion batches + chat history with timestamps
@@ -33,7 +33,7 @@ This version is tuned around the assignment priorities instead of adding extra p
 
 - Next.js App Router
 - React + TypeScript
-- Groq APIs
+- Python + FastAPI backend in `backend/`, which makes all model calls
 - `react-markdown` + `remark-gfm`
 - `vitest` for focused logic tests
 
@@ -58,7 +58,7 @@ components/
   TranscriptPanel.tsx
 hooks/
   useCurrentTime.ts
-  useServerGroqKey.ts
+  useModelList.ts
 lib/
   audio-client.ts
   client-config.ts
@@ -66,7 +66,8 @@ lib/
   client-logger.ts
   client-types.ts
   default-prompts.ts
-  groq-retry.ts
+  model-api.ts
+  model-list.ts
   meeting-context.ts
   server-logger.ts
   suggestion-output.ts
@@ -80,6 +81,7 @@ lib/
 
 - Node.js 22.13+ recommended
 - npm 10+
+- [uv](https://docs.astral.sh/uv/) for the Python backend
 - Browser with `MediaRecorder`
 - Microphone access enabled
 
@@ -91,6 +93,12 @@ npm install
 
 ### Start
 
+Copy `backend/.env.example` to `backend/.env` and add a key. Then run the backend and the app in two terminals:
+
+```bash
+cd backend && uv run uvicorn meetmind_checker.server:app --port 8000
+```
+
 ```bash
 npm run dev
 ```
@@ -99,24 +107,20 @@ Open `http://localhost:3000`.
 
 ## Environment Variables
 
-The app supports two valid key modes:
+Models and keys are set in `backend/.env`; see `backend/README.md`. A Groq key can also be pasted in Settings.
 
-1. User pastes a Groq key in Settings
-2. Server already has `GROQ_API_KEY`
+The Next.js server reads two optional variables from `.env.local`:
 
-Create `.env.local` for server-side fallback:
-
-```bash
-GROQ_API_KEY=your_groq_key_here
-```
+- `MEETMIND_BACKEND_URL`, if the backend is not at `http://127.0.0.1:8000`
+- `GROQ_API_KEY`, which is passed to the backend for Groq models
 
 ## Settings
 
 The Settings modal keeps the assignment-required runtime tuning directly editable:
 
-- Whisper model
+- Transcription model
 - Transcript language
-- Suggestion model
+- Suggestion and chat model
 - Chunk interval
 - Live suggestion context window
 - Expanded answer context window
@@ -230,7 +234,7 @@ npm run build
 ### No Transcript
 
 - Confirm microphone permissions
-- Confirm a pasted key or server-side `GROQ_API_KEY`
+- Confirm the Python backend is running and `backend/.env` has a Groq key, or paste one in Settings
 - Speak long enough to produce a chunk
 - Check `logs/transcription.jsonl` and `logs/errors.jsonl`
 
@@ -239,7 +243,7 @@ npm run build
 - Confirm transcript lines exist first
 - Click Refresh manually
 - Check `logs/suggestions.jsonl`
-- Keep the suggestion model on `openai/gpt-oss-120b`
+- Check that the Python backend is running and the model has a key
 
 ### No Chat Answer
 
@@ -248,7 +252,7 @@ npm run build
 
 ### Rate Limits
 
-Groq calls already retry short `429` responses. If limits persist, reduce prompt/context size or wait briefly.
+Model calls already retry short `429` responses. If limits persist, reduce prompt/context size or wait briefly.
 
 ## Tradeoffs
 
